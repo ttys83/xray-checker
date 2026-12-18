@@ -1,3 +1,5 @@
+include "vless";
+
 def integer($min; $max):
   type == "number" and . == floor and . >= $min and . <= $max;
 
@@ -36,4 +38,36 @@ def valid:
       and .streamSettings.sockopt.dialerProxy == null))
   and ((.servers | map(.id) | unique | length) == (.servers | length));
 
-if length == 1 and (.[0] | valid) then .[0] else error("invalid configuration; see README.md") end
+def ltrim_chars:
+  until(length == 0 or (.[0] | IN(9, 10, 13, 32, 65279) | not); .[1:]);
+
+def trim_config:
+  explode | ltrim_chars | reverse | ltrim_chars | reverse | implode;
+
+def defaults:
+  {probe_url: "https://connectivitycheck.gstatic.com/generate_204", expected_http_code: 204,
+   request_timeout: 8, startup_timeout: 10, stale_after: 900, socks_base_port: 18080};
+
+def load_text:
+  reduce (split("\n") | to_entries[]) as $line ({options: {}, servers: []};
+    ($line.key + 1) as $number
+    | ($line.value | trim_config) as $value
+    | if $value == "" or ($value | startswith("#")) then .
+      elif $value | startswith("vless://") then
+        (.servers | length + 1) as $index
+        | .servers += [try ($value | vless($index)) catch
+          error("line \($number): invalid or unsupported VLESS link")]
+      else
+        ($value | cut("=") | map(. // "" | trim_config)) as [$key, $setting]
+        | if (defaults | has($key) | not) or $setting == "" or (.options | has($key))
+          then error("line \($number): invalid or duplicate setting")
+          else .options[$key] = (if $key == "probe_url" then $setting
+            else try ($setting | tonumber) catch error("line \($number): expected a number") end)
+          end
+      end)
+  | defaults + .options + {servers};
+
+if (explode | ltrim_chars | .[0]) == 123 then
+  try fromjson catch error("invalid legacy JSON configuration")
+else load_text end
+| if valid then . else error("invalid configuration; see README.md") end

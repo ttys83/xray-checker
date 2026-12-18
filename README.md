@@ -14,32 +14,19 @@ sh install.sh
 
 ## Конфигурация
 
-Отредактируйте `/etc/xray-checker/config.json`. У свежей установки список `servers` пуст. Для каждого VPS добавьте объект по примеру:
+Откройте `/etc/xray-checker/config.conf` и вставьте свои ссылки `vless://`, по одной на строку. Порядок строк задаёт порядок проверок. Пустые строки и строки, начинающиеся с `#`, пропускаются. Название после `#` внутри ссылки используется в LuCI. Если названия нет, показывается адрес сервера.
 
-```json
-{
-  "id": "vps-nl",
-  "name": "VPS NL",
-  "outbound": {
-    "protocol": "vless",
-    "settings": {
-      "vnext": [{
-        "address": "vps.example.com",
-        "port": 443,
-        "users": [{"id": "00000000-0000-0000-0000-000000000000", "encryption": "none"}]
-      }]
-    },
-    "streamSettings": {
-      "network": "xhttp",
-      "security": "tls",
-      "tlsSettings": {"serverName": "vps.example.com"},
-      "xhttpSettings": {"path": "/xhttp"}
-    }
-  }
-}
+```ini
+probe_url=https://connectivitycheck.gstatic.com/generate_204
+expected_http_code=204
+vless://00000000-0000-0000-0000-000000000000@vps.example.com:443?type=xhttp&security=tls&sni=vps.example.com&path=%2Fxhttp&mode=packet-up#VPS%20NL
 ```
 
-Подставьте фактический объект клиента Xray из массива `outbounds`. Поле `tag` заменяется автоматически. Идентификаторы `id` должны быть уникальны. Поддерживаются самостоятельные исходящие подключения. Цепочки, использующие `proxySettings` или `sockopt.dialerProxy`, требуют отдельной настройки и отклоняются при валидации.
+Поддерживаются XHTTP, TCP/RAW без HTTP-заголовка, WebSocket, HTTPUpgrade и gRPC в режимах `gun` и `multi`. Ссылки могут использовать TLS, REALITY или `security=none`. Для XHTTP поддерживаются `host`, `path`, `mode` и `extra`. Неподдерживаемый параметр вызывает ошибку с номером строки. [Формат ссылок Xray](https://github.com/XTLS/Xray-core/discussions/716)
+
+Существующий `config.json` продолжает работать, пока отсутствует `config.conf`. Для перехода скопируйте `config.example.conf` в `/etc/xray-checker/config.conf` с правами `600`, перенесите свои настройки и вставьте ссылки. С момента появления `config.conf` он имеет приоритет. Наличие двух файлов позволяет вернуться к прежнему формату, убрав новый файл из этого пути.
+
+Настройки ниже необязательны. Значения по умолчанию приведены в `config.example.conf`, поэтому можно оставить в файле только VLESS-ссылки.
 
 | Поле | Назначение |
 | --- | --- |

@@ -3,7 +3,10 @@ set -eu
 umask 077
 
 program_dir=$(dirname "$(readlink -f "$0")")
-config=${XRAY_CHECKER_CONFIG:-/etc/xray-checker/config.json}
+config=${XRAY_CHECKER_CONFIG:-/etc/xray-checker/config.conf}
+if [ -z "${XRAY_CHECKER_CONFIG:-}" ] && [ ! -e "$config" ] && [ -f /etc/xray-checker/config.json ]; then
+    config=/etc/xray-checker/config.json
+fi
 state_dir=${XRAY_CHECKER_STATE_DIR:-/var/run/xray-checker}
 state=$state_dir/status.json
 version=$(cat "$program_dir/VERSION")
@@ -25,6 +28,10 @@ require_commands() {
             exit 1
         fi
     done
+}
+
+load_config() {
+    jq -eRs -L "$program_dir" -f "$program_dir/config.jq" -- "$config"
 }
 
 check_version() {
@@ -62,7 +69,7 @@ case ${1:---run} in
     --check-version) check_version; exit ;;
     --validate)
         require_commands jq
-        jq -es -f "$program_dir/config.jq" "$config" >/dev/null
+        load_config >/dev/null
         exit
         ;;
     --run) ;;
@@ -118,7 +125,7 @@ if [ ! -f "$state" ]; then
     mv "$work_dir/status.json" "$state"
 fi
 
-jq -es -f "$program_dir/config.jq" "$config" >"$work_dir/config.json" 2>/dev/null ||
+load_config >"$work_dir/config.json" 2>/dev/null ||
     fail_run config_error
 
 snapshot=$work_dir/config.json
