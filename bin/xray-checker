@@ -13,11 +13,12 @@ version=$(cat "$program_dir/VERSION")
 
 usage() {
     cat <<'EOF'
-Usage: xray-checker [--run | --validate | --version | --check-version | --help]
+Usage: xray-checker [--run | --validate | --version | --check-version | --update | --help]
   --run            Probe all VPS listed in the configuration (default)
   --validate       Validate the monitor configuration
   --version        Print the installed version
   --check-version  Check the latest stable GitHub Release
+  --update         Install the latest stable GitHub Release if it is newer
 EOF
 }
 
@@ -34,7 +35,7 @@ load_config() {
     jq -eRs -L "$program_dir" -f "$program_dir/config.jq" -- "$config"
 }
 
-check_version() {
+latest_version() {
     require_commands curl jq
     if ! release=$(curl -q -fsS --noproxy '*' --max-time 15 \
         -H 'Accept: application/vnd.github+json' \
@@ -42,31 +43,67 @@ check_version() {
         echo 'Could not query the latest public GitHub Release.' >&2
         return 1
     fi
-    latest=$(printf '%s\n' "$release" | jq -er '
+    printf '%s\n' "$release" | jq -er '
         .tag_name | select(type == "string" and startswith("v")) | ltrimstr("v")
         | select(split(".") | length == 3 and all(.[];
             length > 0 and (explode | all(.[]; . >= 48 and . <= 57))))
-    ') || {
+    ' || {
         echo 'The release tag must use vMAJOR.MINOR.PATCH.' >&2
         return 1
     }
-    jq -nr --arg current "$version" --arg latest "$latest" '
+}
+
+version_difference() {
+    jq -nr --arg current "$version" --arg latest "$1" '
       def parts: split(".") | map(tonumber);
-      "Installed: \($current)\nLatest: \($latest)\n" +
-      (if ($latest | parts) > ($current | parts) then
-         "Update: https://github.com/ttys83/xray-checker/releases/tag/v\($latest)"
-       elif ($latest | parts) < ($current | parts) then
-         "The installed version is newer than the latest release."
-       else "Up to date."
-       end)
+      ($current | parts) as $installed | ($latest | parts) as $release
+      | if $release > $installed then 1 elif $release < $installed then -1 else 0 end
     '
+}
+
+report_version() {
+    printf 'Installed: %s\nLatest: %s\n' "$version" "$1"
+    case "$2" in
+        1) printf 'Update: https://github.com/ttys83/xray-checker/releases/tag/v%s\n' "$1" ;;
+        -1) echo 'The installed version is newer than the latest release.' ;;
+        0) echo 'Up to date.' ;;
+    esac
+}
+
+check_release() {
+    latest=$(latest_version)
+    difference=$(version_difference "$latest")
+    report_version "$latest" "$difference"
+    [ "$1" = update ] && [ "$difference" -gt 0 ] || return 0
+
+    if [ "$(id -u)" != 0 ]; then
+        echo 'Run xray-checker --update as root.' >&2
+        return 1
+    fi
+    require_commands flock wget sha256sum tar
+    mkdir -p "$state_dir"
+    exec 9>"$state_dir/run.lock"
+    if ! flock -n 9; then
+        echo 'An Xray Checker run or update is in progress. Try again when it finishes.' >&2
+        return 1
+    fi
+
+    # Another updater may have finished while the release metadata was fetched.
+    version=$(cat "$program_dir/VERSION")
+    difference=$(version_difference "$latest")
+    if [ "$difference" -le 0 ]; then
+        report_version "$latest" "$difference"
+        return 0
+    fi
+    exec sh "$program_dir/install-latest.sh" --tag "v$latest"
 }
 
 if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
 case ${1:---run} in
     --help|-h) usage; exit 0 ;;
     --version|-V) printf '%s\n' "$version"; exit 0 ;;
-    --check-version) check_version; exit ;;
+    --check-version) check_release check; exit ;;
+    --update) check_release update; exit ;;
     --validate)
         require_commands jq
         load_config >/dev/null

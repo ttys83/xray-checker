@@ -83,10 +83,11 @@ install_file() {
     fi
 }
 
-for file in VERSION config.jq vless.jq xray-config.jq; do
+for file in config.jq vless.jq xray-config.jq; do
     install_file "$source_dir/bin/$file" "/usr/lib/xray-checker/$file" 644
 done
 install_file "$source_dir/bin/xray-checker" /usr/lib/xray-checker/xray-checker 755
+install_file "$source_dir/install-latest.sh" /usr/lib/xray-checker/install-latest.sh 755
 mkdir -p "$destination/usr/bin"
 ln -sfn ../lib/xray-checker/xray-checker "$destination/usr/bin/xray-checker"
 
@@ -124,5 +125,6 @@ if [ -z "$destination" ]; then
     /etc/init.d/cron restart
 fi
 
+install_file "$source_dir/bin/VERSION" /usr/lib/xray-checker/VERSION 644
 printf '%s\n' "Xray Checker $(cat "$source_dir/bin/VERSION") installed." \
     'Configure /etc/xray-checker/config.conf, then run xray-checker --validate and xray-checker --run.'
