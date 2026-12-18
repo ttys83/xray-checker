@@ -110,7 +110,7 @@ def security_settings($security):
   end;
 
 def vless($index):
-  ltrimstr("vless://") | cut("#") as [$link, $label]
+  ltrimstr("vless://") | cut("#")[0] as $link
   | ($link | cut("?")) as [$authority, $query]
   | ($authority | cut("@")) as [$user, $destination]
   | ($user | decode) as $id
@@ -136,7 +136,7 @@ def vless($index):
   | if ($params.allowInsecure // "0") | IN("0", "false", "") then . else error("insecure TLS options are unsupported") end
   | {
       id: ("vless-" + ($index | tostring)),
-      name: (if ($label // "") == "" then $server.address else $label | decode end),
+      name: $server.address,
       outbound: {
         protocol: "vless",
         settings: {vnext: [$server + {users: [{
