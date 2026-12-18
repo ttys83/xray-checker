@@ -1,0 +1,99 @@
+'use strict';
+'require dom';
+'require poll';
+'require rpc';
+'require view';
+
+const getStatus = rpc.declare({
+	object: 'xray-checker',
+	method: 'status'
+});
+
+function rowStatus(server, staleAfter) {
+	if (!server.checked_at)
+		return _('Not checked yet');
+	if (Date.now() / 1000 - server.checked_at > staleAfter)
+		return _('Stale result');
+
+	switch (server.status) {
+	case 'ok': return _('Available');
+	case 'unexpected_http': return _('Unexpected HTTP code');
+	case 'timeout': return _('Timed out');
+	case 'connection_error': return _('Connection error');
+	default: return _('Unknown status');
+	}
+}
+
+function show(message, table, data) {
+	const messages = {
+		idle: _('Waiting for the first check.'),
+		running: _('Checking VPS in order.'),
+		complete: '',
+		config_error: _('The checker configuration is missing or invalid.'),
+		xray_start_error: _('The Xray monitor could not start or open all SOCKS ports.'),
+		xray_exit_error: _('The Xray monitor exited during the cycle.'),
+		interrupted: _('The check was interrupted.')
+	};
+	const staleAfter = data.stale_after || 900;
+	const rows = (data.servers || []).map(function(server) {
+		const checked = server.checked_at
+			? new Date(server.checked_at * 1000).toLocaleString()
+			: '—';
+		return E('tr', { class: 'tr' }, [
+			E('td', { class: 'td' }, [server.name || server.id]),
+			E('td', { class: 'td' }, [rowStatus(server, staleAfter)]),
+			E('td', { class: 'td' }, [String(server.http_code || '—')]),
+			E('td', { class: 'td' }, [
+				server.latency_ms == null ? '—' : _('%s ms').format(server.latency_ms)
+			]),
+			E('td', { class: 'td' }, [checked])
+		]);
+	});
+
+	dom.content(message, [messages[data.status] || '']);
+	message.hidden = !message.textContent;
+	dom.content(table, rows.length ? rows : [
+		E('tr', { class: 'tr' }, [
+			E('td', { class: 'td', colspan: 5 }, [_('No VPS results yet.')])
+		])
+	]);
+}
+
+return view.extend({
+	load: function() {
+		return getStatus();
+	},
+
+	render: function(data) {
+		const message = E('p', { role: 'status' });
+		const body = E('tbody');
+		show(message, body, data);
+		poll.add(function() {
+			return getStatus().then(function(updated) {
+				show(message, body, updated);
+			}, function() {
+				dom.content(message, [_('Could not refresh the results.')]);
+				message.hidden = false;
+			});
+		}, 10);
+
+		return E('div', {}, [
+			E('h2', {}, [_('Xray')]),
+			message,
+			E('table', { class: 'table' }, [
+				E('thead', {}, [E('tr', { class: 'tr table-titles' }, [
+					E('th', { class: 'th', scope: 'col' }, [_('VPS')]),
+					E('th', { class: 'th', scope: 'col' }, [_('Status')]),
+					E('th', { class: 'th', scope: 'col' }, [_('HTTP code')]),
+					E('th', { class: 'th', scope: 'col' }, [_('Latency')]),
+					E('th', { class: 'th', scope: 'col' }, [_('Last check')])
+				])]),
+				body
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});

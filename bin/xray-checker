@@ -1,0 +1,211 @@
+#!/bin/sh
+set -eu
+umask 077
+
+program_dir=$(dirname "$(readlink -f "$0")")
+config=${XRAY_CHECKER_CONFIG:-/etc/xray-checker/config.json}
+state_dir=${XRAY_CHECKER_STATE_DIR:-/var/run/xray-checker}
+state=$state_dir/status.json
+version=$(cat "$program_dir/VERSION")
+
+usage() {
+    cat <<'EOF'
+Usage: xray-checker [--run | --validate | --version | --check-version | --help]
+  --run            Probe all VPS listed in the configuration (default)
+  --validate       Validate the monitor configuration
+  --version        Print the installed version
+  --check-version  Check the latest stable GitHub Release
+EOF
+}
+
+require_commands() {
+    for dependency in "$@"; do
+        if ! command -v "$dependency" >/dev/null 2>&1; then
+            echo "Missing dependency: $dependency" >&2
+            exit 1
+        fi
+    done
+}
+
+check_version() {
+    require_commands curl jq
+    if ! release=$(curl -q -fsS --noproxy '*' --max-time 15 \
+        -H 'Accept: application/vnd.github+json' \
+        'https://api.github.com/repos/ttys83/xray-checker/releases/latest'); then
+        echo 'Could not query the latest public GitHub Release.' >&2
+        return 1
+    fi
+    latest=$(printf '%s\n' "$release" | jq -er '
+        .tag_name | select(type == "string" and startswith("v")) | ltrimstr("v")
+        | select(split(".") | length == 3 and all(.[];
+            length > 0 and (explode | all(.[]; . >= 48 and . <= 57))))
+    ') || {
+        echo 'The release tag must use vMAJOR.MINOR.PATCH.' >&2
+        return 1
+    }
+    jq -nr --arg current "$version" --arg latest "$latest" '
+      def parts: split(".") | map(tonumber);
+      "Installed: \($current)\nLatest: \($latest)\n" +
+      (if ($latest | parts) > ($current | parts) then
+         "Update: https://github.com/ttys83/xray-checker/releases/tag/v\($latest)"
+       elif ($latest | parts) < ($current | parts) then
+         "The installed version is newer than the latest release."
+       else "Up to date."
+       end)
+    '
+}
+
+if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
+case ${1:---run} in
+    --help|-h) usage; exit 0 ;;
+    --version|-V) printf '%s\n' "$version"; exit 0 ;;
+    --check-version) check_version; exit ;;
+    --validate)
+        require_commands jq
+        jq -es -f "$program_dir/config.jq" "$config" >/dev/null
+        exit
+        ;;
+    --run) ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+require_commands jq xray curl flock sha256sum
+mkdir -p "$state_dir"
+exec 9>"$state_dir/run.lock"
+flock -n 9 || exit 0
+
+work_dir=$(mktemp -d "$state_dir/run.XXXXXX")
+xray_pid=
+cleanup() {
+    if [ -n "$xray_pid" ]; then
+        kill "$xray_pid" 2>/dev/null || :
+        for attempt in 1 2 3; do
+            kill -0 "$xray_pid" 2>/dev/null || break
+            sleep 1
+        done
+        kill -KILL "$xray_pid" 2>/dev/null || :
+        wait "$xray_pid" 2>/dev/null || :
+    fi
+    rm -rf "$work_dir"
+}
+trap cleanup EXIT
+update_state() {
+    jq "$@" "$state" >"$work_dir/status.json"
+    mv -f "$work_dir/status.json" "$state"
+}
+
+fail_run() {
+    update_state --arg status "$1" --argjson now "$(date +%s)" \
+        '.status = $status | .finished_at = $now'
+    echo "xray-checker: $1" >&2
+    exit 1
+}
+
+interrupt_run() {
+    if [ -f "$state" ]; then
+        update_state --argjson now "$(date +%s)" \
+            '.status = "interrupted" | .finished_at = $now' || :
+    fi
+    exit "$1"
+}
+
+trap 'interrupt_run 130' INT
+trap 'interrupt_run 143' TERM
+trap 'interrupt_run 129' HUP
+
+if [ ! -f "$state" ]; then
+    printf '%s\n' '{"status":"idle","servers":[]}' >"$work_dir/status.json"
+    mv "$work_dir/status.json" "$state"
+fi
+
+jq -es -f "$program_dir/config.jq" "$config" >"$work_dir/config.json" 2>/dev/null ||
+    fail_run config_error
+
+snapshot=$work_dir/config.json
+probe_url=$(jq -r '.probe_url' "$snapshot")
+expected_code=$(jq -r '.expected_http_code' "$snapshot")
+request_timeout=$(jq -r '.request_timeout' "$snapshot")
+startup_timeout=$(jq -r '.startup_timeout' "$snapshot")
+base_port=$(jq -r '.socks_base_port' "$snapshot")
+stale_after=$(jq -r '.stale_after // 900' "$snapshot")
+server_count=$(jq '.servers | length' "$snapshot")
+
+jq -cS '. as $config | .servers[] | {
+    id, name, probe_url: $config.probe_url, expected_code: $config.expected_http_code, outbound
+}' "$snapshot" >"$work_dir/servers.jsonl"
+while IFS= read -r entry; do
+    hash=$(printf '%s' "$entry" | sha256sum)
+    printf '%s\n' "$entry" | jq -c --arg fingerprint "${hash%% *}" \
+        '{id,name,$fingerprint}'
+done <"$work_dir/servers.jsonl" >"$work_dir/rows.jsonl"
+
+update_state --slurpfile rows "$work_dir/rows.jsonl" \
+    --argjson started "$(date +%s)" --argjson expected "$expected_code" \
+    --argjson stale_after "$stale_after" '
+    . as $previous |
+    {status:"running", started_at:$started, expected_http_code:$expected, stale_after:$stale_after, servers:
+      [$rows[] as $row |
+       ([($previous.servers // [])[] | select(.id == $row.id and .fingerprint == $row.fingerprint)][0]
+        // {status:"pending"}) + $row]}
+'
+
+jq -e -f "$program_dir/xray-config.jq" "$snapshot" >"$work_dir/xray.json" ||
+    fail_run config_error
+
+xray run -config "$work_dir/xray.json" >"$work_dir/xray.log" 2>&1 9>&- &
+xray_pid=$!
+
+listeners_ready() {
+    for fd in /proc/"$xray_pid"/fd/*; do
+        link=$(readlink "$fd" 2>/dev/null) || continue
+        case "$link" in
+            'socket:['*']')
+                inode=${link#socket:\[}
+                printf '%s\n' "${inode%\]}"
+                ;;
+        esac
+    done >"$work_dir/sockets"
+
+    awk -v base="$base_port" -v count="$server_count" '
+        BEGIN { for (i=0; i<count; i++) wanted[sprintf("0100007F:%04X", base+i)] = 1 }
+        FILENAME == ARGV[1] { owned[$1] = 1; next }
+        $4 == "0A" && ($2 in wanted) && ($10 in owned) { delete wanted[$2]; ready++ }
+        END { exit !(ready == count) }
+    ' "$work_dir/sockets" /proc/net/tcp
+}
+
+remaining=$startup_timeout
+while ! listeners_ready; do
+    kill -0 "$xray_pid" 2>/dev/null && [ "$remaining" -gt 0 ] || fail_run xray_start_error
+    sleep 1
+    remaining=$((remaining - 1))
+done
+
+index=0
+while IFS= read -r row; do
+    port=$((base_port + index))
+    curl_exit=0
+    result=$(curl -q -s --noproxy '' --proxy "socks5h://127.0.0.1:$port" \
+        --max-time "$request_timeout" --proto '=https' --output /dev/null \
+        --write-out '%{http_code} %{time_total}' --url "$probe_url") || curl_exit=$?
+    code=${result%% *}
+    elapsed=${result#* }
+    case "$code" in [1-5][0-9][0-9]) ;; *) code=null ;; esac
+    case "$curl_exit" in
+        0) if [ "$code" = "$expected_code" ]; then outcome=ok; else outcome=unexpected_http; fi ;;
+        28) outcome=timeout ;;
+        *) outcome=connection_error ;;
+    esac
+    if [ "$curl_exit" != 0 ]; then elapsed=null; fi
+    update_state --argjson index "$index" --arg outcome "$outcome" \
+        --argjson code "$code" --arg elapsed "$elapsed" --argjson now "$(date +%s)" '
+        .servers[$index] += {
+          status:$outcome, http_code:$code, checked_at:$now,
+          latency_ms: ($elapsed | tonumber? // null | if . == null then . else (. * 1000 | round) end)
+        }
+    '
+    index=$((index + 1))
+    kill -0 "$xray_pid" 2>/dev/null || fail_run xray_exit_error
+done <"$work_dir/rows.jsonl"
+
+update_state --argjson now "$(date +%s)" '.status = "complete" | .finished_at = $now'

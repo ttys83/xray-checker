@@ -1,0 +1,10 @@
+{
+  "luci-app-xray-checker": {
+    "description": "Read Xray Checker results",
+    "read": {
+      "ubus": {
+        "xray-checker": ["status"]
+      }
+    }
+  }
+}

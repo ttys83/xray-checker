@@ -1,0 +1,13 @@
+{
+  "admin/status/xray-checker": {
+    "title": "Xray",
+    "order": 85,
+    "action": {
+      "type": "view",
+      "path": "status/xray-checker"
+    },
+    "depends": {
+      "acl": ["luci-app-xray-checker"]
+    }
+  }
+}

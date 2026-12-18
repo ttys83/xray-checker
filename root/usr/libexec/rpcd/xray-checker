@@ -1,0 +1,16 @@
+#!/bin/sh
+
+state_dir=${XRAY_CHECKER_STATE_DIR:-/var/run/xray-checker}
+
+case "$1" in
+    list) printf '%s\n' '{"status":{}}' ;;
+    call)
+        [ "$2" = status ] || exit 1
+        jq -ec '
+            {status, started_at, finished_at, stale_after, expected_http_code, servers:
+               [.servers[] | {id, name, status, checked_at, http_code, latency_ms}]}
+        ' "$state_dir/status.json" 2>/dev/null ||
+            printf '%s\n' '{"status":"idle","servers":[]}'
+        ;;
+    *) exit 1 ;;
+esac

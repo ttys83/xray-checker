@@ -1,0 +1,9 @@
+{
+  "probe_url": "https://connectivitycheck.gstatic.com/generate_204",
+  "expected_http_code": 204,
+  "request_timeout": 8,
+  "startup_timeout": 10,
+  "stale_after": 900,
+  "socks_base_port": 18080,
+  "servers": []
+}
