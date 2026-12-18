@@ -163,6 +163,17 @@ if [ ! -f "$state" ]; then
     mv "$work_dir/status.json" "$state"
 fi
 
+history_dir=$state_dir/history
+oldest_day=$(( ($(date +%s) - 7 * 86400) / 86400 ))
+for directory in "$history_dir"/*; do
+    day=${directory##*/}
+    case "$day" in ''|*[!0-9]*) continue ;; esac
+    if [ -d "$directory" ] && [ "$day" -lt "$oldest_day" ]; then
+        rm -f "$directory"/*.jsonl || :
+        rmdir "$directory" 2>/dev/null || :
+    fi
+done
+
 load_config >"$work_dir/config.json" 2>/dev/null ||
     fail_run config_error
 
@@ -174,6 +185,16 @@ startup_timeout=$(jq -r '.startup_timeout' "$snapshot")
 base_port=$(jq -r '.socks_base_port' "$snapshot")
 stale_after=$(jq -r '.stale_after // 900' "$snapshot")
 server_count=$(jq '.servers | length' "$snapshot")
+
+record_history() {
+    sample_dir=$history_dir/$(($1 / 86400))
+    sample_id=$(printf '%s\n' "$2" | jq -er '.id') || return 1
+    sample=$(printf '%s\n' "$2" | jq -ec --argjson measurement "$3" '
+      {fingerprint} + $measurement
+    ') || return 1
+    mkdir -p "$sample_dir" &&
+        printf '%s\n' "$sample" >>"$sample_dir/$sample_id.jsonl"
+}
 
 jq -cS '. as $config | .servers[] | {
     id, name, probe_url: $config.probe_url, expected_code: $config.expected_http_code, outbound
@@ -243,13 +264,18 @@ while IFS= read -r row; do
         *) outcome=connection_error ;;
     esac
     if [ "$curl_exit" != 0 ]; then elapsed=null; fi
-    update_state --argjson index "$index" --arg outcome "$outcome" \
-        --argjson code "$code" --arg elapsed "$elapsed" --argjson now "$(date +%s)" '
-        .servers[$index] += {
+    checked_at=$(date +%s)
+    measurement=$(jq -nc --arg outcome "$outcome" --argjson code "$code" \
+        --arg elapsed "$elapsed" --argjson now "$checked_at" '
+        {
           status:$outcome, http_code:$code, checked_at:$now,
           latency_ms: ($elapsed | tonumber? // null | if . == null then . else (. * 1000 | round) end)
         }
-    '
+    ')
+    record_history "$checked_at" "$row" "$measurement" ||
+        printf '%s\n' 'xray-checker: could not record probe history' >&2
+    update_state --argjson index "$index" --argjson measurement "$measurement" \
+        '.servers[$index] += $measurement'
     index=$((index + 1))
     kill -0 "$xray_pid" 2>/dev/null || fail_run xray_exit_error
 done <"$work_dir/rows.jsonl"

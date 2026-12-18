@@ -3,7 +3,7 @@
     "description": "Read Xray Checker results",
     "read": {
       "ubus": {
-        "xray-checker": ["status"]
+        "xray-checker": ["status", "history"]
       }
     }
   }
