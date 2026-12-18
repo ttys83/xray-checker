@@ -148,9 +148,10 @@ done <"$work_dir/servers.jsonl" >"$work_dir/rows.jsonl"
 
 update_state --slurpfile rows "$work_dir/rows.jsonl" \
     --argjson started "$(date +%s)" --argjson expected "$expected_code" \
-    --argjson stale_after "$stale_after" '
+    --argjson stale_after "$stale_after" --arg probe_url "$probe_url" '
     . as $previous |
-    {status:"running", started_at:$started, expected_http_code:$expected, stale_after:$stale_after, servers:
+    {status:"running", started_at:$started, probe_url:$probe_url,
+     expected_http_code:$expected, stale_after:$stale_after, servers:
       [$rows[] as $row |
        ([($previous.servers // [])[] | select(.id == $row.id and .fingerprint == $row.fingerprint)][0]
         // {status:"pending"}) + $row]}

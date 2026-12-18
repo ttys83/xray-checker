@@ -24,7 +24,7 @@ function rowStatus(server, staleAfter) {
 	}
 }
 
-function show(message, table, data) {
+function show(message, probe, table, data) {
 	const messages = {
 		idle: _('Waiting for the first check.'),
 		running: _('Checking VPS in order.'),
@@ -52,6 +52,12 @@ function show(message, table, data) {
 
 	dom.content(message, [messages[data.status] || '']);
 	message.hidden = !message.textContent;
+	const probeUrl = data.probe_url;
+	probe.hidden = typeof probeUrl !== 'string' || !probeUrl.startsWith('https://');
+	dom.content(probe, probe.hidden ? [] : [
+		_('Test URL'), ': ',
+		E('a', { href: probeUrl, target: '_blank', rel: 'noopener noreferrer' }, [probeUrl])
+	]);
 	dom.content(table, rows.length ? rows : [
 		E('tr', { class: 'tr' }, [
 			E('td', { class: 'td', colspan: 5 }, [_('No VPS results yet.')])
@@ -66,11 +72,12 @@ return view.extend({
 
 	render: function(data) {
 		const message = E('p', { role: 'status' });
+		const probe = E('p');
 		const body = E('tbody');
-		show(message, body, data);
+		show(message, probe, body, data);
 		poll.add(function() {
 			return getStatus().then(function(updated) {
-				show(message, body, updated);
+				show(message, probe, body, updated);
 			}, function() {
 				dom.content(message, [_('Could not refresh the results.')]);
 				message.hidden = false;
@@ -79,6 +86,7 @@ return view.extend({
 
 		return E('div', {}, [
 			E('h2', {}, [_('Xray')]),
+			probe,
 			message,
 			E('table', { class: 'table' }, [
 				E('thead', {}, [E('tr', { class: 'tr table-titles' }, [

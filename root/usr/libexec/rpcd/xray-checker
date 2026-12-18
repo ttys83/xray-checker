@@ -7,7 +7,7 @@ case "$1" in
     call)
         [ "$2" = status ] || exit 1
         jq -ec '
-            {status, started_at, finished_at, stale_after, expected_http_code, servers:
+            {status, started_at, finished_at, probe_url, stale_after, expected_http_code, servers:
                [.servers[] | {id, name, status, checked_at, http_code, latency_ms}]}
         ' "$state_dir/status.json" 2>/dev/null ||
             printf '%s\n' '{"status":"idle","servers":[]}'
