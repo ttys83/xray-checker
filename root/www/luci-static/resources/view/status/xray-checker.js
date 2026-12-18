@@ -9,6 +9,12 @@ const getStatus = rpc.declare({
 	method: 'status'
 });
 
+function coloredStatus(label, light, dark) {
+	return E('span', {
+		style: `color: ${light}; color: light-dark(${light}, ${dark});`
+	}, [label]);
+}
+
 function rowStatus(server, staleAfter) {
 	if (!server.checked_at)
 		return _('Not checked yet');
@@ -16,10 +22,10 @@ function rowStatus(server, staleAfter) {
 		return _('Stale result');
 
 	switch (server.status) {
-	case 'ok': return _('Available');
-	case 'unexpected_http': return _('Unexpected HTTP code');
-	case 'timeout': return _('Timed out');
-	case 'connection_error': return _('Connection error');
+	case 'ok': return coloredStatus(_('Available'), '#137333', '#81c995');
+	case 'unexpected_http': return coloredStatus(_('Unexpected HTTP code'), '#8a6100', '#fdd663');
+	case 'timeout': return coloredStatus(_('Timed out'), '#b3261e', '#f28b82');
+	case 'connection_error': return coloredStatus(_('Connection error'), '#b3261e', '#f28b82');
 	default: return _('Unknown status');
 	}
 }
