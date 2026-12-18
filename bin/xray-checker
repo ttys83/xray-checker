@@ -19,6 +19,7 @@ Usage: xray-checker [--run | --validate | --version | --check-version | --update
   --version        Print the installed version
   --check-version  Check the latest stable GitHub Release
   --update         Install the latest stable GitHub Release if it is newer
+  --help, -h, help Show this help
 EOF
 }
 
@@ -100,7 +101,7 @@ check_release() {
 
 if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
 case ${1:---run} in
-    --help|-h) usage; exit 0 ;;
+    --help|-h|help) usage; exit 0 ;;
     --version|-V) printf '%s\n' "$version"; exit 0 ;;
     --check-version) check_release check; exit ;;
     --update) check_release update; exit ;;
