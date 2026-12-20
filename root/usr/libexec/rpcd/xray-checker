@@ -50,6 +50,7 @@ case "${1-}:${2-}" in
         jq -ec '
             {status, started_at, finished_at, probe_url, stale_after, expected_http_code, servers:
                [.servers[] | {id, name, status, checked_at, http_code, latency_ms,
+                 outbound_ipv4_country, outbound_ipv6_country,
                  outbound_ipv4: (.outbound_ipv4 // (.outbound_ip | strings | select(contains(":") | not)) // null),
                  outbound_ipv6: (.outbound_ipv6 // (.outbound_ip | strings | select(contains(":"))) // null)}]}
         ' "$state_dir/status.json" 2>/dev/null ||

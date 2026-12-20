@@ -36,6 +36,12 @@ function rowStatus(server, staleAfter) {
 	}
 }
 
+function outboundAddress(ip, country) {
+	if (!ip)
+		return '—';
+	return country ? `${ip} (${country})` : ip;
+}
+
 function show(message, probe, table, data) {
 	const messages = {
 		idle: _('Waiting for the first check.'),
@@ -54,8 +60,8 @@ function show(message, probe, table, data) {
 		return E('tr', { class: 'tr' }, [
 			E('td', { class: 'td' }, [server.name || server.id]),
 			E('td', { class: 'td' }, [
-				E('div', {}, [server.outbound_ipv4 || '—']),
-				E('div', {}, [server.outbound_ipv6 || '—'])
+				E('div', {}, [outboundAddress(server.outbound_ipv4, server.outbound_ipv4_country)]),
+				E('div', {}, [outboundAddress(server.outbound_ipv6, server.outbound_ipv6_country)])
 			]),
 			E('td', { class: 'td' }, [rowStatus(server, staleAfter)]),
 			E('td', { class: 'td' }, [String(server.http_code || '—')]),

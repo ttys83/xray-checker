@@ -243,6 +243,17 @@ lookup_outbound_ip() {
     '
 }
 
+lookup_outbound_country() {
+    [ -n "$2" ] || return 1
+    response=$(curl -q -fs --noproxy '' --proxy "$1" --max-time "$ip_timeout" \
+        --max-filesize 256 --proto '=https' \
+        --url "https://ipwho.is/$2?fields=success,country_code") || return 1
+    printf '%s\n' "$response" | jq -er '
+        select(.success == true) | .country_code | strings
+        | select(length == 2 and (explode | all(.[]; . >= 65 and . <= 90)))
+    ' 2>/dev/null
+}
+
 jq -cS '. as $config | .servers[] | {
     id, name, probe_url: $config.probe_url, expected_code: $config.expected_http_code, outbound
 }' "$snapshot" >"$work_dir/servers.jsonl"
@@ -315,6 +326,8 @@ while IFS= read -r row; do
     checked_at=$(date +%s)
     outbound_ipv4=$(lookup_outbound_ip "$proxy" 4) || outbound_ipv4=
     outbound_ipv6=$(lookup_outbound_ip "$proxy" 6) || outbound_ipv6=
+    outbound_ipv4_country=$(lookup_outbound_country "$proxy" "$outbound_ipv4") || outbound_ipv4_country=
+    outbound_ipv6_country=$(lookup_outbound_country "$proxy" "$outbound_ipv6") || outbound_ipv6_country=
     measurement=$(jq -nc --arg outcome "$outcome" --argjson code "$code" \
         --arg elapsed "$elapsed" --argjson now "$checked_at" '
         {
@@ -325,10 +338,14 @@ while IFS= read -r row; do
     record_history "$checked_at" "$row" "$measurement" ||
         printf '%s\n' 'xray-checker: could not record probe history' >&2
     update_state --argjson index "$index" --argjson measurement "$measurement" \
-        --arg outbound_ipv4 "$outbound_ipv4" --arg outbound_ipv6 "$outbound_ipv6" '
+        --arg outbound_ipv4 "$outbound_ipv4" --arg outbound_ipv6 "$outbound_ipv6" \
+        --arg outbound_ipv4_country "$outbound_ipv4_country" \
+        --arg outbound_ipv6_country "$outbound_ipv6_country" '
         .servers[$index] += ($measurement + {
             outbound_ipv4: ($outbound_ipv4 | select(length > 0) // null),
-            outbound_ipv6: ($outbound_ipv6 | select(length > 0) // null)
+            outbound_ipv6: ($outbound_ipv6 | select(length > 0) // null),
+            outbound_ipv4_country: ($outbound_ipv4_country | select(length > 0) // null),
+            outbound_ipv6_country: ($outbound_ipv6_country | select(length > 0) // null)
         }) | del(.servers[$index].outbound_ip)
     '
     index=$((index + 1))
