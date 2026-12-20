@@ -53,6 +53,7 @@ function show(message, probe, table, data) {
 			: '—';
 		return E('tr', { class: 'tr' }, [
 			E('td', { class: 'td' }, [server.name || server.id]),
+			E('td', { class: 'td' }, [server.outbound_ip || '—']),
 			E('td', { class: 'td' }, [rowStatus(server, staleAfter)]),
 			E('td', { class: 'td' }, [String(server.http_code || '—')]),
 			E('td', { class: 'td' }, [
@@ -72,7 +73,7 @@ function show(message, probe, table, data) {
 	]);
 	dom.content(table, rows.length ? rows : [
 		E('tr', { class: 'tr' }, [
-			E('td', { class: 'td', colspan: 5 }, [_('No VPS results yet.')])
+			E('td', { class: 'td', colspan: 6 }, [_('No VPS results yet.')])
 		])
 	]);
 }
@@ -347,6 +348,7 @@ return view.extend({
 			E('table', { class: 'table' }, [
 				E('thead', {}, [E('tr', { class: 'tr table-titles' }, [
 					E('th', { class: 'th', scope: 'col' }, [_('VPS')]),
+					E('th', { class: 'th', scope: 'col' }, [_('Outbound IP')]),
 					E('th', { class: 'th', scope: 'col' }, [_('Status')]),
 					E('th', { class: 'th', scope: 'col' }, [_('HTTP code')]),
 					E('th', { class: 'th', scope: 'col' }, [_('Latency')]),

@@ -49,7 +49,7 @@ case "${1-}:${2-}" in
     call:status)
         jq -ec '
             {status, started_at, finished_at, probe_url, stale_after, expected_http_code, servers:
-               [.servers[] | {id, name, status, checked_at, http_code, latency_ms}]}
+               [.servers[] | {id, name, status, checked_at, http_code, latency_ms, outbound_ip}]}
         ' "$state_dir/status.json" 2>/dev/null ||
             printf '%s\n' '{"status":"idle","servers":[]}'
         ;;
