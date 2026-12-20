@@ -12,8 +12,13 @@ const getStatus = rpc.declare({
 const getHistory = rpc.declare({
 	object: 'xray-checker',
 	method: 'history',
-	params: ['id', 'period']
+	params: ['id', 'period'],
+	reject: true
 });
+
+const historyColors = [
+	'#377dd3', '#d85326', '#218555', '#a047a3', '#b57b00', '#008590', '#bc3974', '#6762be'
+];
 
 function coloredStatus(label, light, dark) {
 	return E('span', {
@@ -77,10 +82,14 @@ function show(message, probe, table, data) {
 	]);
 }
 
-function drawHistory(canvas, history, gap) {
+function drawHistory(canvas, series, since, until, gap) {
 	const width = canvas.clientWidth || 640;
-	const height = 240;
+	const failureRows = series.filter(function(entry) {
+		return entry.samples.some(function(sample) { return !hasLatency(sample); });
+	});
+	const height = 240 + 12 * Math.max(0, failureRows.length - 1);
 	const scale = Math.min(window.devicePixelRatio || 1, 2);
+	canvas.style.height = height + 'px';
 	canvas.width = Math.round(width * scale);
 	canvas.height = Math.round(height * scale);
 
@@ -88,10 +97,12 @@ function drawHistory(canvas, history, gap) {
 	ctx.scale(scale, scale);
 	ctx.font = '12px sans-serif';
 	const foreground = getComputedStyle(canvas).color;
-	const left = 44, right = width - 12, top = 14, bottom = height - 46;
-	const duration = history.until - history.since;
-	const maxLatency = history.samples.reduce(function(max, sample) {
-		return sample.status === 'ok' ? Math.max(max, sample.latency_ms || 0) : max;
+	const left = 44, right = width - 12, top = 14, bottom = 194;
+	const duration = until - since;
+	const maxLatency = series.reduce(function(max, entry) {
+		return entry.samples.reduce(function(max, sample) {
+			return hasLatency(sample) ? Math.max(max, sample.latency_ms) : max;
+		}, max);
 	}, 0);
 	const ceiling = Math.max(50, Math.ceil(maxLatency / 50) * 50);
 
@@ -110,7 +121,7 @@ function drawHistory(canvas, history, gap) {
 	}
 
 	for (let i = 0; i <= 2; i++) {
-		const time = new Date((history.since + duration * i / 2) * 1000);
+		const time = new Date((since + duration * i / 2) * 1000);
 		const label = duration > 86400
 			? time.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 			: time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -118,16 +129,31 @@ function drawHistory(canvas, history, gap) {
 		ctx.fillText(label, left + (right - left) * i / 2, height - 5);
 	}
 
-	const points = history.samples.map(function(sample) {
-		const ok = sample.status === 'ok' && Number.isFinite(sample.latency_ms);
-		return {
-			sample, ok,
-			x: left + (sample.checked_at - history.since) * (right - left) / duration,
-			y: ok ? bottom - sample.latency_ms * (bottom - top) / ceiling : bottom + 12
-		};
-	});
+	const points = [];
+	for (const entry of series) {
+		const failedY = bottom + 12 * (failureRows.indexOf(entry) + 1);
+		const serverPoints = entry.samples.map(function(sample) {
+			const ok = hasLatency(sample);
+			return {
+				sample, ok, id: entry.id, label: entry.label,
+				x: left + (sample.checked_at - since) * (right - left) / duration,
+				y: ok ? bottom - sample.latency_ms * (bottom - top) / ceiling : failedY
+			};
+		});
+		drawSeries(ctx, serverPoints, entry.color, gap);
+		for (const point of serverPoints)
+			points.push(point);
+	}
+	return points.sort(function(a, b) { return a.sample.checked_at - b.sample.checked_at; });
+}
 
-	ctx.strokeStyle = '#377dd3';
+function hasLatency(sample) {
+	return sample.status === 'ok' && Number.isFinite(sample.latency_ms);
+}
+
+function drawSeries(ctx, points, color, gap) {
+	ctx.strokeStyle = color;
+	ctx.fillStyle = color;
 	ctx.lineWidth = 2;
 	ctx.beginPath();
 	let previous = null;
@@ -147,11 +173,11 @@ function drawHistory(canvas, history, gap) {
 	for (const point of points) {
 		ctx.beginPath();
 		if (point.ok) {
-			ctx.fillStyle = '#377dd3';
 			ctx.arc(point.x, point.y, 2, 0, 2 * Math.PI);
 			ctx.fill();
 		} else {
-			ctx.strokeStyle = point.sample.status === 'unexpected_http' ? '#b97900' : '#cf5148';
+			ctx.strokeStyle = point.label ? color :
+				(point.sample.status === 'unexpected_http' ? '#b97900' : '#cf5148');
 			ctx.moveTo(point.x - 3, point.y - 3);
 			ctx.lineTo(point.x + 3, point.y + 3);
 			ctx.moveTo(point.x + 3, point.y - 3);
@@ -159,7 +185,6 @@ function drawHistory(canvas, history, gap) {
 			ctx.stroke();
 		}
 	}
-	return points;
 }
 
 function historyView() {
@@ -179,9 +204,11 @@ function historyView() {
 	});
 	canvas.hidden = true;
 
-	let servers = [], serverOptions = '', gap = 900;
-	let sequence = 0, requested = null, displayed = null;
-	let history = null, points = [], selectedPoint = -1;
+	const colors = new Map();
+	const histories = new Map();
+	let servers = [], serverOptions = '', gap = 900, probe = [];
+	let sequence = 0, selection = null;
+	let points = [], selectedPoint = -1;
 
 	function inspect(index) {
 		const point = points[index];
@@ -197,10 +224,9 @@ function historyView() {
 			connection_error: _('Connection error'),
 			unexpected_http: _('Unexpected HTTP code')
 		};
-		const info = [
-			new Date(sample.checked_at * 1000).toLocaleString(),
-			state[sample.status] || _('Unknown status')
-		];
+		const info = point.label ? [point.label] : [];
+		info.push(new Date(sample.checked_at * 1000).toLocaleString(),
+			state[sample.status] || _('Unknown status'));
 		if (sample.latency_ms != null)
 			info.push(_('%s ms').format(sample.latency_ms));
 		if (sample.http_code != null)
@@ -208,62 +234,125 @@ function historyView() {
 		dom.content(details, [info.join(' · ')]);
 	}
 
-	function draw() {
-		if (history && !canvas.hidden)
-			points = drawHistory(canvas, history, gap);
+	function loadHistory(item, periodValue) {
+		const cached = histories.get(item.id);
+		if (cached && !cached.failed && cached.checkedAt === item.checked_at)
+			return cached.promise;
+
+		const entry = { checkedAt: item.checked_at, failed: false };
+		entry.promise = getHistory(item.id, periodValue).then(function(result) {
+			if (!Array.isArray(result?.samples) || !Number.isFinite(result.since) ||
+				!Number.isFinite(result.until) || result.since >= result.until)
+				throw new Error('Invalid latency history');
+			return result;
+		}).catch(function() {
+			entry.failed = true;
+			return null;
+		});
+		histories.set(item.id, entry);
+		return entry.promise;
+	}
+
+	function colorFor(id) {
+		if (!colors.has(id)) {
+			const index = colors.size;
+			const hue = (index * 137.508 % 360).toFixed(2);
+			colors.set(id, historyColors[index] ?? `hsl(${hue}, 65%, 43%)`);
+		}
+		return colors.get(id);
+	}
+
+	function clearChart() {
+		canvas.hidden = true;
+		legend.hidden = true;
+		points = [];
+		selectedPoint = -1;
+		dom.content(details, []);
 	}
 
 	function refresh() {
-		const selected = servers.find(function(item) { return item.id === server.value; });
-		if (!selected) {
-			sequence++;
-			requested = null;
-			displayed = null;
-			history = null;
-			points = [];
-			canvas.hidden = true;
-			legend.hidden = true;
-			dom.content(details, []);
+		const all = server.value === '';
+		const selected = all ? servers : servers.filter(function(item) { return item.id === server.value; });
+		const periodValue = period.value;
+		const nextSelection = JSON.stringify([server.value, periodValue, probe]);
+		const request = ++sequence;
+		if (nextSelection !== selection) {
+			selection = nextSelection;
+			histories.clear();
+			clearChart();
+			dom.content(message, [_('Loading history…')]);
+		}
+		if (!selected.length) {
+			histories.clear();
+			clearChart();
 			dom.content(message, [_('No VPS results yet.')]);
 			return Promise.resolve();
 		}
-		const selection = [selected.id, period.value].join(':');
-		const current = [selection, selected.checked_at].join(':');
-		if (current === requested) {
-			draw();
-			return Promise.resolve();
-		}
-		requested = current;
-		const request = ++sequence;
-		if (selection !== displayed) {
-			canvas.hidden = true;
-			legend.hidden = true;
-			points = [];
-			dom.content(details, []);
-			dom.content(message, [_('Loading history…')]);
-		}
 
-		return getHistory(selected.id, period.value).then(function(result) {
+		const names = new Map();
+		for (const item of selected) {
+			const name = item.name || item.id;
+			names.set(name, (names.get(name) || 0) + 1);
+		}
+		const entries = selected.map(function(item) {
+			const name = item.name || item.id;
+			return {
+				id: item.id,
+				label: names.get(name) > 1 ? `${name} (${item.id})` : name,
+				color: colorFor(item.id)
+			};
+		});
+		return Promise.all(selected.map(function(item) {
+			return loadHistory(item, periodValue);
+		})).then(function(results) {
 			if (request !== sequence)
 				return;
-			const inspected = points[selectedPoint]?.sample.checked_at;
-			displayed = selection;
-			history = result;
-			canvas.hidden = !result.samples.length;
-			legend.hidden = canvas.hidden;
-			dom.content(message, canvas.hidden ? [_('No samples in this period.')] : []);
+			const inspected = points[selectedPoint];
+			const failed = [];
+			let latest = null;
+			const series = [];
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i];
+				const result = results[i];
+				if (result) {
+					if (!latest || result.until > latest.until)
+						latest = result;
+					series.push({ ...result, ...entry, label: all ? entry.label : '' });
+				} else {
+					failed.push(entry.label);
+				}
+			}
+			for (const entry of series) {
+				entry.samples = entry.samples.filter(function(sample) {
+					return sample.checked_at >= latest.since && sample.checked_at <= latest.until;
+				});
+			}
+
+			canvas.hidden = !series.some(function(entry) { return entry.samples.length; });
+			if (failed.length)
+				dom.content(message, [all ? _('Could not load latency history for %s.').format(failed.join(', ')) :
+					_('Could not load latency history.')]);
+			else
+				dom.content(message, canvas.hidden ? [_('No samples in this period.')] : []);
+			legend.hidden = !all && canvas.hidden;
+			dom.content(legend, all ? entries.map(function(entry) {
+				return E('span', { style: 'display: inline-block; margin-inline-end: 1em;' }, [
+					E('span', { style: 'color: ' + entry.color, 'aria-hidden': 'true' }, ['● ']),
+					entry.label
+				]);
+			}).concat(['× ', _('Failed checks')]) : ['× ', _('Failed checks')]);
+
 			if (!canvas.hidden) {
-				draw();
-				const index = points.findIndex(function(point) { return point.sample.checked_at === inspected; });
+				points = drawHistory(canvas, series, latest.since, latest.until, gap);
+				const index = points.findIndex(function(point) {
+					return inspected && point.id === inspected.id &&
+						point.sample.checked_at === inspected.sample.checked_at;
+				});
 				inspect(index >= 0 ? index : points.length - 1);
 			} else {
 				points = [];
+				selectedPoint = -1;
 				dom.content(details, []);
-			}
-		}).catch(function() {
-			if (request === sequence) {
-				requested = null;
-				dom.content(message, [_('Could not load latency history.')]);
 			}
 		});
 	}
@@ -271,10 +360,13 @@ function historyView() {
 	server.addEventListener('change', refresh);
 	period.addEventListener('change', refresh);
 	canvas.addEventListener('pointermove', function(event) {
-		const x = event.clientX - canvas.getBoundingClientRect().left;
+		const rect = canvas.getBoundingClientRect();
+		const x = event.clientX - rect.left;
+		const y = event.clientY - rect.top;
 		let nearest = -1, distance = 16;
 		for (let i = 0; i < points.length; i++) {
-			const delta = Math.abs(points[i].x - x);
+			const point = points[i];
+			const delta = point.label ? Math.hypot(point.x - x, point.y - y) : Math.abs(point.x - x);
 			if (delta < distance) {
 				distance = delta;
 				nearest = i;
@@ -303,15 +395,21 @@ function historyView() {
 		update: function(data) {
 			servers = data.servers || [];
 			gap = data.stale_after || 900;
+			probe = [data.probe_url, data.expected_http_code];
 			const options = JSON.stringify(servers.map(function(item) { return [item.id, item.name]; }));
 			if (options !== serverOptions) {
 				serverOptions = options;
 				const previous = server.value;
-				dom.content(server, servers.map(function(item) {
+				const choices = [E('option', { value: '' }, [_('All VPS')])];
+				dom.content(server, choices.concat(servers.map(function(item) {
 					return E('option', { value: item.id }, [item.name || item.id]);
-				}));
-				if (servers.some(function(item) { return item.id === previous; }))
-					server.value = previous;
+				})));
+				const ids = new Set(servers.map(function(item) { return item.id; }));
+				for (const id of histories.keys()) {
+					if (!ids.has(id))
+						histories.delete(id);
+				}
+				server.value = ids.has(previous) ? previous : '';
 			}
 			return refresh();
 		}
