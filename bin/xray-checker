@@ -181,6 +181,8 @@ snapshot=$work_dir/config.json
 probe_url=$(jq -r '.probe_url' "$snapshot")
 expected_code=$(jq -r '.expected_http_code' "$snapshot")
 request_timeout=$(jq -r '.request_timeout' "$snapshot")
+ip_timeout=$request_timeout
+if [ "$ip_timeout" -gt 3 ]; then ip_timeout=3; fi
 startup_timeout=$(jq -r '.startup_timeout' "$snapshot")
 base_port=$(jq -r '.socks_base_port' "$snapshot")
 stale_after=$(jq -r '.stale_after // 900' "$snapshot")
@@ -194,6 +196,62 @@ record_history() {
     ') || return 1
     mkdir -p "$sample_dir" &&
         printf '%s\n' "$sample" >>"$sample_dir/$sample_id.jsonl"
+}
+
+lookup_outbound_ip() {
+    case "$2" in
+        4) url=https://api.ipify.org ;;
+        6) url=https://api6.ipify.org ;;
+    esac
+    response=$(curl -q -fs --noproxy '' --proxy "$1" --max-time "$ip_timeout" \
+        --max-filesize 64 --proto '=https' --url "$url") || return 1
+    printf '%s\n' "$response" | LC_ALL=C awk -v family="$2" '
+        function ipv4(address, octets, i) {
+            if (split(address, octets, /[.]/) != 4) return 0
+            for (i = 1; i <= 4; i++)
+                if (octets[i] !~ /^[0-9]+$/ || length(octets[i]) > 3 || octets[i] > 255)
+                    return 0
+            return 1
+        }
+        function hextets(address, groups, count, i) {
+            if (address == "") return 0
+            count = split(address, groups, ":")
+            for (i = 1; i <= count; i++)
+                if (groups[i] !~ /^[0-9A-Fa-f]+$/ || length(groups[i]) > 4)
+                    return -1
+            return count
+        }
+        function ipv6(address, compression, left, right, tail) {
+            if (index(address, ".")) {
+                tail = address
+                sub(/^.*:/, "", tail)
+                if (!ipv4(tail)) return 0
+                address = substr(address, 1, length(address) - length(tail)) "0:0"
+            }
+            compression = index(address, "::")
+            if (!compression) return hextets(address) == 8
+            left = hextets(substr(address, 1, compression - 1))
+            right = hextets(substr(address, compression + 2))
+            return left >= 0 && right >= 0 && left + right < 8
+        }
+        NR == 1 { sub(/\r$/, ""); address = $0 }
+        END {
+            if (NR != 1 || !(family == 6 ? ipv6(address) : ipv4(address)))
+                exit 1
+            print address
+        }
+    '
+}
+
+lookup_outbound_country() {
+    [ -n "$2" ] || return 1
+    response=$(curl -q -fs --noproxy '' --proxy "$1" --max-time "$ip_timeout" \
+        --max-filesize 256 --proto '=https' \
+        --url "https://ipwho.is/$2?fields=success,country_code") || return 1
+    printf '%s\n' "$response" | jq -er '
+        select(.success == true) | .country_code | strings
+        | select(length == 2 and (explode | all(.[]; . >= 65 and . <= 90)))
+    ' 2>/dev/null
 }
 
 jq -cS '. as $config | .servers[] | {
@@ -251,8 +309,9 @@ done
 index=0
 while IFS= read -r row; do
     port=$((base_port + index))
+    proxy="socks5h://127.0.0.1:$port"
     curl_exit=0
-    result=$(curl -q -s --noproxy '' --proxy "socks5h://127.0.0.1:$port" \
+    result=$(curl -q -s --noproxy '' --proxy "$proxy" \
         --max-time "$request_timeout" --proto '=https' --output /dev/null \
         --write-out '%{http_code} %{time_total}' --url "$probe_url") || curl_exit=$?
     code=${result%% *}
@@ -265,6 +324,10 @@ while IFS= read -r row; do
     esac
     if [ "$curl_exit" != 0 ]; then elapsed=null; fi
     checked_at=$(date +%s)
+    outbound_ipv4=$(lookup_outbound_ip "$proxy" 4) || outbound_ipv4=
+    outbound_ipv6=$(lookup_outbound_ip "$proxy" 6) || outbound_ipv6=
+    outbound_ipv4_country=$(lookup_outbound_country "$proxy" "$outbound_ipv4") || outbound_ipv4_country=
+    outbound_ipv6_country=$(lookup_outbound_country "$proxy" "$outbound_ipv6") || outbound_ipv6_country=
     measurement=$(jq -nc --arg outcome "$outcome" --argjson code "$code" \
         --arg elapsed "$elapsed" --argjson now "$checked_at" '
         {
@@ -275,7 +338,16 @@ while IFS= read -r row; do
     record_history "$checked_at" "$row" "$measurement" ||
         printf '%s\n' 'xray-checker: could not record probe history' >&2
     update_state --argjson index "$index" --argjson measurement "$measurement" \
-        '.servers[$index] += $measurement'
+        --arg outbound_ipv4 "$outbound_ipv4" --arg outbound_ipv6 "$outbound_ipv6" \
+        --arg outbound_ipv4_country "$outbound_ipv4_country" \
+        --arg outbound_ipv6_country "$outbound_ipv6_country" '
+        .servers[$index] += ($measurement + {
+            outbound_ipv4: ($outbound_ipv4 | select(length > 0) // null),
+            outbound_ipv6: ($outbound_ipv6 | select(length > 0) // null),
+            outbound_ipv4_country: ($outbound_ipv4_country | select(length > 0) // null),
+            outbound_ipv6_country: ($outbound_ipv6_country | select(length > 0) // null)
+        }) | del(.servers[$index].outbound_ip)
+    '
     index=$((index + 1))
     kill -0 "$xray_pid" 2>/dev/null || fail_run xray_exit_error
 done <"$work_dir/rows.jsonl"
