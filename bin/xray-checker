@@ -199,9 +199,13 @@ record_history() {
 }
 
 lookup_outbound_ip() {
+    case "$2" in
+        4) url=https://api.ipify.org ;;
+        6) url=https://api6.ipify.org ;;
+    esac
     response=$(curl -q -fs --noproxy '' --proxy "$1" --max-time "$ip_timeout" \
-        --max-filesize 64 --proto '=https' --url 'https://api64.ipify.org') || return 1
-    printf '%s\n' "$response" | LC_ALL=C awk '
+        --max-filesize 64 --proto '=https' --url "$url") || return 1
+    printf '%s\n' "$response" | LC_ALL=C awk -v family="$2" '
         function ipv4(address, octets, i) {
             if (split(address, octets, /[.]/) != 4) return 0
             for (i = 1; i <= 4; i++)
@@ -232,7 +236,7 @@ lookup_outbound_ip() {
         }
         NR == 1 { sub(/\r$/, ""); address = $0 }
         END {
-            if (NR != 1 || !(index(address, ":") ? ipv6(address) : ipv4(address)))
+            if (NR != 1 || !(family == 6 ? ipv6(address) : ipv4(address)))
                 exit 1
             print address
         }
@@ -309,7 +313,8 @@ while IFS= read -r row; do
     esac
     if [ "$curl_exit" != 0 ]; then elapsed=null; fi
     checked_at=$(date +%s)
-    outbound_ip=$(lookup_outbound_ip "$proxy") || outbound_ip=
+    outbound_ipv4=$(lookup_outbound_ip "$proxy" 4) || outbound_ipv4=
+    outbound_ipv6=$(lookup_outbound_ip "$proxy" 6) || outbound_ipv6=
     measurement=$(jq -nc --arg outcome "$outcome" --argjson code "$code" \
         --arg elapsed "$elapsed" --argjson now "$checked_at" '
         {
@@ -320,8 +325,12 @@ while IFS= read -r row; do
     record_history "$checked_at" "$row" "$measurement" ||
         printf '%s\n' 'xray-checker: could not record probe history' >&2
     update_state --argjson index "$index" --argjson measurement "$measurement" \
-        --arg outbound_ip "$outbound_ip" \
-        '.servers[$index] += ($measurement + {outbound_ip: ($outbound_ip | select(length > 0) // null)})'
+        --arg outbound_ipv4 "$outbound_ipv4" --arg outbound_ipv6 "$outbound_ipv6" '
+        .servers[$index] += ($measurement + {
+            outbound_ipv4: ($outbound_ipv4 | select(length > 0) // null),
+            outbound_ipv6: ($outbound_ipv6 | select(length > 0) // null)
+        }) | del(.servers[$index].outbound_ip)
+    '
     index=$((index + 1))
     kill -0 "$xray_pid" 2>/dev/null || fail_run xray_exit_error
 done <"$work_dir/rows.jsonl"

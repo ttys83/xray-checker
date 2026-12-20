@@ -53,7 +53,10 @@ function show(message, probe, table, data) {
 			: '—';
 		return E('tr', { class: 'tr' }, [
 			E('td', { class: 'td' }, [server.name || server.id]),
-			E('td', { class: 'td' }, [server.outbound_ip || '—']),
+			E('td', { class: 'td' }, [
+				E('div', {}, [server.outbound_ipv4 || '—']),
+				E('div', {}, [server.outbound_ipv6 || '—'])
+			]),
 			E('td', { class: 'td' }, [rowStatus(server, staleAfter)]),
 			E('td', { class: 'td' }, [String(server.http_code || '—')]),
 			E('td', { class: 'td' }, [
