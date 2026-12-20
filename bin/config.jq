@@ -68,6 +68,6 @@ def load_text:
   | defaults + .options + {servers};
 
 if (explode | ltrim_chars | .[0]) == 123 then
-  try fromjson catch error("invalid legacy JSON configuration")
-else load_text end
+  (try fromjson catch error("invalid legacy JSON configuration")) | .source_format = "json"
+else load_text | .source_format = "vless" end
 | if valid then . else error("invalid configuration; see README.md") end

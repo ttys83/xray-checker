@@ -20,22 +20,30 @@ history() {
 
     now=$(date +%s)
     since=$((now - seconds))
-    fingerprint=$(jq -er --arg id "$id" '
-        .servers[] | select(.id == $id) | .fingerprint | strings
-    ' "$state_dir/status.json" 2>/dev/null) || fingerprint=
+    sources=$(jq -ec --arg id "$id" '
+        .servers[] | select(.id == $id and (.fingerprint | type == "string"))
+        | (.legacy_fingerprints // {} | with_entries(select(
+            .key | startswith("vless-") and length <= 63
+            and (ltrimstr("vless-") | length > 0 and (explode | all(.[]; . >= 48 and . <= 57)))
+        ))) + {($id): .fingerprint}
+    ' "$state_dir/status.json" 2>/dev/null) || sources='{}'
 
     (
-        if [ -n "$fingerprint" ]; then
+        printf '%s\n' "$sources" | jq -r 'keys[]' | while IFS= read -r source_id; do
             day=$((since / 86400))
             while [ "$day" -le "$((now / 86400))" ]; do
-                file=$state_dir/history/$day/$id.jsonl
-                if [ -f "$file" ]; then cat "$file" 2>/dev/null || :; fi
+                file=$state_dir/history/$day/$source_id.jsonl
+                if [ -f "$file" ]; then
+                    awk -v id="$source_id" '{ print id "\t" $0 }' "$file" 2>/dev/null || :
+                fi
                 day=$((day + 1))
             done
-        fi
-    ) | jq -Rnc --arg fingerprint "$fingerprint" --argjson since "$since" --argjson now "$now" '
+        done
+    ) | jq -Rnc --argjson sources "$sources" --argjson since "$since" --argjson now "$now" '
         {since: $since, until: $now, samples: ([
-          inputs | fromjson?
+          inputs | index("\t") as $tab
+          | ($sources[.[:$tab]]) as $fingerprint
+          | .[$tab + 1:] | fromjson?
           | select(type == "object" and .fingerprint == $fingerprint and (.checked_at | type == "number"))
           | select(.checked_at >= $since and .checked_at <= $now)
           | {checked_at, status, http_code, latency_ms}
