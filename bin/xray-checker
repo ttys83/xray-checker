@@ -121,6 +121,7 @@ flock -n 9 || exit 0
 
 work_dir=$(mktemp -d "$state_dir/run.XXXXXX")
 xray_pid=
+registry_temp=
 cleanup() {
     if [ -n "$xray_pid" ]; then
         kill "$xray_pid" 2>/dev/null || :
@@ -131,6 +132,7 @@ cleanup() {
         kill -KILL "$xray_pid" 2>/dev/null || :
         wait "$xray_pid" 2>/dev/null || :
     fi
+    if [ -n "$registry_temp" ]; then rm -f "$registry_temp"; fi
     rm -rf "$work_dir"
 }
 trap cleanup EXIT
@@ -158,6 +160,88 @@ trap 'interrupt_run 130' INT
 trap 'interrupt_run 143' TERM
 trap 'interrupt_run 129' HUP
 
+fingerprint() {
+    digest=$(printf '%s' "$1" | sha256sum) || return 1
+    printf '%s\n' "${digest%% *}"
+}
+
+validate_registry() {
+    jq -es '
+        def hex: length == 64 and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
+        def stable_id: type == "string" and startswith("vless-")
+            and (ltrimstr("vless-") | split("-") | map(length) == [8,4,4,4,12])
+            and (ltrimstr("vless-") | explode | all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102) or . == 45));
+        length == 1 and (.[0] | type == "object"
+            and all(to_entries[]; (.key | hex) and (.value | type == "array" and all(.[]; stable_id)))
+            and ([.[][]] | length == (unique | length)))
+    ' "$1" >/dev/null
+}
+
+assign_stable_ids() {
+    registry_dir=${XRAY_CHECKER_STATE_DIR:-$(dirname "$config")}
+    registry=$registry_dir/server-ids.json
+    entries=$work_dir/registry.json
+    changed=0
+    if [ -e "$registry" ]; then
+        cp "$registry" "$entries" && validate_registry "$entries" || return 1
+    else
+        printf '{}\n' >"$entries" || return 1
+    fi
+
+    jq -cS '.servers[].outbound' "$snapshot" >"$work_dir/profiles.jsonl" || return 1
+    while IFS= read -r profile; do
+        fingerprint "$profile" || return 1
+    done <"$work_dir/profiles.jsonl" >"$work_dir/profiles" || return 1
+    # Keep one ordered list of IDs per profile so identical links retain separate slots.
+    jq -Rn -r '
+        foreach inputs as $profile ({}; .[$profile] += 1; [$profile, (.[$profile] - 1)] | @tsv)
+    ' <"$work_dir/profiles" >"$work_dir/slots" || return 1
+
+    while read -r profile slot; do
+        id=$(jq -r --arg profile "$profile" --argjson slot "$slot" \
+            '.[$profile][$slot] // empty' "$entries") || return 1
+        if [ -z "$id" ]; then
+            IFS= read -r uuid </proc/sys/kernel/random/uuid || return 1
+            id=vless-$uuid
+            jq --arg profile "$profile" --arg id "$id" '.[$profile] += [$id]' \
+                "$entries" >"$work_dir/registry.next" || return 1
+            mv "$work_dir/registry.next" "$entries" || return 1
+            changed=1
+        fi
+        printf '%s\n' "$id" || return 1
+    done <"$work_dir/slots" >"$work_dir/ids" || return 1
+
+    jq --rawfile ids "$work_dir/ids" '
+        ($ids | split("\n")) as $ids | .servers |=
+            (to_entries | map(.value + {id: $ids[.key]}))
+    ' "$snapshot" >"$work_dir/stable-config.json" || return 1
+    if [ "$changed" -eq 1 ]; then
+        validate_registry "$entries" || return 1
+        # Rename within the registry directory, which may be on a different filesystem from state.
+        registry_temp=$(mktemp "$registry_dir/.server-ids.XXXXXX") || return 1
+        cat "$entries" >"$registry_temp" && mv -f "$registry_temp" "$registry" || return 1
+        registry_temp=
+    fi
+    snapshot=$work_dir/stable-config.json
+}
+
+index_legacy_history() {
+    # Prefix each record with its source ID. A positional ID can contain several profiles.
+    for file in "$history_dir"/*/vless-*.jsonl; do
+        [ -f "$file" ] || continue
+        legacy_id=${file##*/}
+        legacy_id=${legacy_id%.jsonl}
+        case "${legacy_id#vless-}" in ''|*[!0-9]*) continue ;; esac
+        awk -v id="$legacy_id" '{ print id "\t" $0 }' "$file" 2>/dev/null || :
+    done
+    # The previous result may still exist even if no history file was written.
+    jq -r '
+        .servers[] | select(.id | strings | startswith("vless-"))
+        | select(.id | ltrimstr("vless-") | length > 0 and (explode | all(.[]; . >= 48 and . <= 57)))
+        | "\(.id)\t\(. | tojson)"
+    ' "$state" 2>/dev/null
+}
+
 if [ ! -f "$state" ]; then
     printf '%s\n' '{"status":"idle","servers":[]}' >"$work_dir/status.json"
     mv "$work_dir/status.json" "$state"
@@ -178,6 +262,19 @@ load_config >"$work_dir/config.json" 2>/dev/null ||
     fail_run config_error
 
 snapshot=$work_dir/config.json
+if [ "$(jq -r '.source_format' "$snapshot")" = vless ]; then
+    assign_stable_ids || fail_run config_error
+    index_legacy_history | jq -Rn '
+        reduce inputs as $line ({};
+            ($line | index("\t")) as $tab
+            | ($line[:$tab]) as $id
+            | (($line[$tab + 1:] | fromjson? | objects | .fingerprint | strings) // null) as $fingerprint
+            | if $fingerprint == null then . else .[$id][$fingerprint] = true end)
+    ' >"$work_dir/legacy.json"
+else
+    printf '{}\n' >"$work_dir/legacy.json"
+fi
+
 probe_url=$(jq -r '.probe_url' "$snapshot")
 expected_code=$(jq -r '.expected_http_code' "$snapshot")
 request_timeout=$(jq -r '.request_timeout' "$snapshot")
@@ -258,9 +355,22 @@ jq -cS '. as $config | .servers[] | {
     id, name, probe_url: $config.probe_url, expected_code: $config.expected_http_code, outbound
 }' "$snapshot" >"$work_dir/servers.jsonl"
 while IFS= read -r entry; do
-    hash=$(printf '%s' "$entry" | sha256sum)
-    printf '%s\n' "$entry" | jq -c --arg fingerprint "${hash%% *}" \
-        '{id,name,$fingerprint}'
+    current_fingerprint=$(fingerprint "$entry")
+    # jq uses the same canonical ordering as the old writer and substitutes only the old ID.
+    printf '%s\n' "$entry" | jq -rS --slurpfile legacy "$work_dir/legacy.json" '
+        . as $entry | $legacy[0] | keys[] as $id | "\($id) \($entry + {id: $id} | tojson)"
+    ' >"$work_dir/legacy-entries"
+    while IFS=' ' read -r legacy_id legacy_entry; do
+        legacy_fingerprint=$(fingerprint "$legacy_entry")
+        printf '%s %s\n' "$legacy_id" "$legacy_fingerprint"
+    done <"$work_dir/legacy-entries" >"$work_dir/aliases"
+    printf '%s\n' "$entry" | jq -c --arg fingerprint "$current_fingerprint" \
+        --slurpfile legacy "$work_dir/legacy.json" --rawfile aliases "$work_dir/aliases" '
+        {id, name, $fingerprint, legacy_fingerprints: (
+            $aliases | split("\n") | map(select(length > 0) | split(" "))
+            | map(select(. as [$id, $fingerprint] | $legacy[0][$id][$fingerprint]) | {key: .[0], value: .[1]})
+            | from_entries)}
+    '
 done <"$work_dir/servers.jsonl" >"$work_dir/rows.jsonl"
 
 update_state --slurpfile rows "$work_dir/rows.jsonl" \
@@ -271,6 +381,9 @@ update_state --slurpfile rows "$work_dir/rows.jsonl" \
      expected_http_code:$expected, stale_after:$stale_after, servers:
       [$rows[] as $row |
        ([($previous.servers // [])[] | select(.id == $row.id and .fingerprint == $row.fingerprint)][0]
+        // ([($previous.servers // [])[] | select(.checked_at and .fingerprint
+                and $row.legacy_fingerprints[.id] == .fingerprint)]
+            | max_by(.checked_at))
         // {status:"pending"}) + $row]}
 '
 
